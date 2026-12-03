@@ -1,0 +1,166 @@
+<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>MayuraOderflow</title>
+<style>
+*{box-sizing:border-box}html,body,#root{height:100%;margin:0}
+body{background:#000;color:#d4d4d8;font:13px system-ui,sans-serif}
+.app{display:flex;flex-direction:column;height:100%}
+.bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:6px 8px;border-bottom:1px solid #1f1f23;background:#0a0a0c}
+button{background:#141418;color:#d4d4d8;border:1px solid #2a2a30;border-radius:4px;padding:5px 9px;cursor:pointer}
+button.on{background:#facc15;color:#000;border-color:#facc15}
+.px{font-weight:700;font-size:16px;color:#22c55e}.px.dn{color:#a855f7}
+.badge{font-size:11px;padding:3px 6px;border-radius:4px;background:#3b2a05;color:#facc15}
+.badge.real{background:#052e16;color:#22c55e}
+.wrap{flex:1;position:relative;min-height:0}canvas{width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+.panel{position:absolute;right:8px;top:8px;background:#0e0e12ee;border:1px solid #2a2a30;border-radius:6px;padding:10px;display:grid;gap:7px;width:230px;z-index:2}
+.panel label{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.panel input[type=number]{width:70px;background:#000;color:#fff;border:1px solid #333;padding:3px}
+.err{color:#f87171;padding:6px 10px}
+.legend{position:absolute;left:8px;top:6px;font-size:11px;color:#a1a1aa;pointer-events:none}
+@media(max-width:600px){.panel{width:calc(100% - 16px)}}
+</style></head><body><div id="root"></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.3.1/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.3.1/umd/react-dom.production.min.js"></script>
+<script>
+const h=React.createElement,{useState,useEffect,useRef,useMemo}=React;
+const TFS=['1m','3m','5m','15m','30m','1h','4h'];
+const DEF={tick:0.5,ratio:3,stack:3,va:70,profile:true,deltaPanel:true,levelDelta:false,imb:true,abs:true,poll:10};
+const G='#22c55e',P='#a855f7',Y='#facc15',clamp=(x,a,b)=>Math.min(b,Math.max(a,x));
+
+// ---- Footprint aggregation engine (ESTIMATED: derived from OHLC, not tape data) ----
+function build(c,S){
+  const t=S.tick,lo=Math.floor(c.l/t+1e-9)*t,n=Math.round((Math.ceil(c.h/t-1e-9)*t-lo)/t)+1;
+  const rng=Math.max(c.h-c.l,t),V=c.v>0?c.v:Math.round(rng*100);
+  const mid=(c.o+c.c)/2,sd=Math.max(rng/3,t),bias=(c.c-c.o)/rng,w=[];let s=0;
+  for(let i=0;i<n;i++){const x=Math.exp(-.5*((lo+i*t-mid)/sd)**2)+.05;w.push(x);s+=x}
+  const lv=w.map((x,i)=>{const p=lo+i*t,bs=clamp(.5+.35*bias+.15*(p-mid)/rng,.05,.95),v=V*x/s;
+    return{p,bid:Math.round(v*(1-bs)),ask:Math.round(v*bs)}});
+  let poc=0,tot=0,delta=0;
+  lv.forEach((l,i)=>{l.t=l.bid+l.ask;tot+=l.t;delta+=l.ask-l.bid;if(l.t>lv[poc].t)poc=i});
+  lv.forEach((l,i)=>{l.bi=i>0&&l.ask>0&&l.ask>=S.ratio*Math.max(lv[i-1].bid,1);
+    l.si=i<n-1&&l.bid>0&&l.bid>=S.ratio*Math.max(lv[i+1].ask,1)});
+  for(const k of['bi','si']){let r=0;for(let i=0;i<=n;i++){if(i<n&&lv[i][k])r++;else{
+    if(r>=S.stack)for(let j=i-r;j<i;j++)lv[j][k+'s']=1;r=0}}}
+  return{...c,lv,tot,delta,poc};
+}
+function enrich(cs,S){
+  const a=cs.map(c=>build(c,S)),avg=a.reduce((s,c)=>s+c.tot,0)/(a.length||1);let cd=0;
+  a.forEach(c=>{cd+=c.delta;c.cd=cd;const r=Math.max(c.h-c.l,S.tick);
+    c.abs=c.tot>1.5*avg&&Math.abs(c.c-c.o)<.3*r&&Math.abs(c.delta)>.25*c.tot});
+  return a;
+}
+function profile(vis,S){
+  const m=new Map();
+  vis.forEach(c=>c.lv.forEach(l=>{const k=Math.round(l.p/S.tick),o=m.get(k)||{p:l.p,bid:0,ask:0};o.bid+=l.bid;o.ask+=l.ask;m.set(k,o)}));
+  const L=[...m.values()].sort((a,b)=>a.p-b.p);if(!L.length)return null;
+  let poc=0,total=0;L.forEach((l,i)=>{l.t=l.bid+l.ask;total+=l.t;if(l.t>L[poc].t)poc=i});
+  let lo=poc,hi=poc,acc=L[poc].t;
+  while(acc<total*S.va/100&&(lo>0||hi<L.length-1)){
+    const dn=lo>0?L[lo-1].t:-1,up=hi<L.length-1?L[hi+1].t:-1;
+    if(up>=dn){hi++;acc+=L[hi].t}else{lo--;acc+=L[lo].t}}
+  return{L,poc:L[poc].p,val:L[lo].p,vah:L[hi].p};
+}
+
+// ---- Renderer ----
+function draw(cv,data,S,view){
+  const dpr=devicePixelRatio||1,W=cv.clientWidth,H=cv.clientHeight;cv.width=W*dpr;cv.height=H*dpr;
+  const x=cv.getContext('2d');x.scale(dpr,dpr);x.fillStyle='#000';x.fillRect(0,0,W,H);
+  if(!data.length)return;
+  const AX=62,PW=S.profile&&W>520?90:0,DH=S.deltaPanel?80:0,cw=view.cw,CW=W-AX-PW,top=22,CH=H-DH-top-18;
+  const n=Math.max(1,Math.floor(CW/cw)),end=clamp(data.length-Math.round(view.off),1,data.length),vis=data.slice(Math.max(0,end-n),end);
+  let mx=-1e9,mn=1e9;vis.forEach(c=>{mx=Math.max(mx,c.h);mn=Math.min(mn,c.l)});mx+=S.tick*2;mn-=S.tick*2;
+  const y=p=>top+(mx-p)/(mx-mn)*CH,rowH=y(0)-y(S.tick),cx=k=>CW-(vis.length-k)*cw;
+  // grid + price axis
+  x.font='11px monospace';x.textAlign='left';x.textBaseline='middle';
+  const step=Math.max(1,Math.ceil(16/rowH))*S.tick*(rowH<4?5:1);
+  for(let p=Math.ceil(mn/step)*step;p<mx;p+=step){x.strokeStyle='#111';x.beginPath();x.moveTo(0,y(p));x.lineTo(CW,y(p));x.stroke();
+    x.fillStyle='#71717a';x.fillText(p.toFixed(2),W-AX+6,y(p))}
+  const pr=profile(vis,S);
+  vis.forEach((c,k)=>{
+    const X=cx(k),up=c.c>=c.o,col=up?G:P,mxL=Math.max(...c.lv.map(l=>Math.max(l.bid,l.ask)),1);
+    x.fillStyle=col;x.fillRect(X+1,y(c.h),3,y(c.l)-y(c.h)+rowH);           // candle range bar
+    const bt=y(Math.max(c.o,c.c)),bb=y(Math.min(c.o,c.c))+rowH;x.fillStyle=col;x.fillRect(X+1,bt,5,bb-bt);
+    const text=rowH>=10&&cw>=64,x0=X+8,half=(cw-12)/2;
+    c.lv.forEach((l,i)=>{
+      const Y0=y(l.p)-rowH/2*0,yy=y(l.p+S.tick/2);
+      x.fillStyle=`rgba(168,85,247,${.08+.5*l.bid/mxL})`;x.fillRect(x0,yy,half,rowH-1);
+      x.fillStyle=`rgba(34,197,94,${.08+.5*l.ask/mxL})`;x.fillRect(x0+half,yy,half,rowH-1);
+      if(S.imb&&l.bi){x.strokeStyle=l.bis?'#4ade80':'#16a34a';x.lineWidth=l.bis?2:1;x.strokeRect(x0+half,yy,half,rowH-1)}
+      if(S.imb&&l.si){x.strokeStyle=l.sis?'#d8b4fe':'#7e22ce';x.lineWidth=l.sis?2:1;x.strokeRect(x0,yy,half,rowH-1)}
+      x.lineWidth=1;
+      if(i===c.poc){x.strokeStyle=Y;x.lineWidth=2;x.strokeRect(x0,yy,cw-12,rowH-1);x.lineWidth=1}
+      if(text){x.font=`${Math.min(11,rowH-2)}px monospace`;x.fillStyle='#e4e4e7';
+        if(S.levelDelta){x.textAlign='center';x.fillStyle=l.ask>=l.bid?G:P;x.fillText(l.ask-l.bid,x0+half,yy+rowH/2)}
+        else{x.textAlign='right';x.fillText(l.bid,x0+half-3,yy+rowH/2);x.textAlign='left';x.fillText(l.ask,x0+half+3,yy+rowH/2)}}
+    });
+    if(S.abs&&c.abs){x.fillStyle='#fb923c';x.font='bold 10px sans-serif';x.textAlign='center';x.fillText('ABS',X+cw/2,y(c.h)-8)}
+    x.fillStyle='#71717a';x.font='10px sans-serif';x.textAlign='center';
+    if(k%Math.max(1,Math.round(80/cw))===0){const d=new Date(c.t*1000);
+      x.fillText(String(d.getUTCHours()).padStart(2,'0')+':'+String(d.getUTCMinutes()).padStart(2,'0'),X+cw/2,H-DH-6)}
+  });
+  // VAH / VAL / POC lines + profile
+  if(pr){[['VAH',pr.vah,'#60a5fa'],['VAL',pr.val,'#60a5fa'],['POC',pr.poc,Y]].forEach(([n,p,c])=>{
+    x.strokeStyle=c;x.setLineDash([4,4]);x.beginPath();x.moveTo(0,y(p));x.lineTo(CW+PW,y(p));x.stroke();x.setLineDash([]);
+    x.fillStyle=c;x.textAlign='left';x.font='10px sans-serif';x.fillText(n+' '+p.toFixed(2),4,y(p)-6)});
+    if(PW){const m=Math.max(...pr.L.map(l=>l.t));
+      pr.L.forEach(l=>{const yy=y(l.p+S.tick/2),w=l.t/m*(PW-6),d=Math.abs(l.ask-l.bid)/m*(PW-6);
+        x.fillStyle=l.p===pr.poc?Y:(l.p>=pr.val&&l.p<=pr.vah?'#3b82f6aa':'#3f3f46');x.fillRect(CW+2,yy,w,Math.max(1,rowH-1));
+        x.fillStyle=l.ask>=l.bid?G:P;x.fillRect(CW+2,yy+rowH*.3,d,Math.max(1,rowH*.4))})}}
+  // last price
+  const last=data[data.length-1].c;x.strokeStyle='#fff6';x.setLineDash([2,3]);x.beginPath();x.moveTo(0,y(last));x.lineTo(W-AX,y(last));x.stroke();x.setLineDash([]);
+  x.fillStyle=last>=data[data.length-1].o?G:P;x.fillRect(W-AX,y(last)-8,AX,16);x.fillStyle='#000';x.textAlign='left';x.font='bold 11px monospace';x.fillText(last.toFixed(2),W-AX+5,y(last));
+  // delta + cumulative delta panel
+  if(DH){const y0=H-DH+4,hh=DH-8,md=Math.max(...vis.map(c=>Math.abs(c.delta)),1),cds=vis.map(c=>c.cd),cmx=Math.max(...cds),cmn=Math.min(...cds);
+    x.strokeStyle='#1f1f23';x.beginPath();x.moveTo(0,y0+hh/2);x.lineTo(CW,y0+hh/2);x.stroke();
+    vis.forEach((c,k)=>{const b=c.delta/md*hh/2;x.fillStyle=c.delta>=0?G:P;x.fillRect(cx(k)+8,y0+hh/2-Math.max(b,0),cw-12,Math.abs(b))});
+    x.strokeStyle=Y;x.beginPath();vis.forEach((c,k)=>{const yy=y0+hh-(c.cd-cmn)/Math.max(cmx-cmn,1)*hh;k?x.lineTo(cx(k)+cw/2,yy):x.moveTo(cx(k)+cw/2,yy)});x.stroke();
+    x.fillStyle='#71717a';x.textAlign='left';x.font='10px sans-serif';x.fillText('Delta (bars) / Cumulative Delta (line)',4,y0+6)}
+}
+
+
+const TDMAP={'1m':['1min',1],'3m':['1min',3],'5m':['5min',1],'15m':['15min',1],'30m':['30min',1],'1h':['1h',1],'4h':['4h',1]};
+function resample(rows,sec){const o=[];for(const r of rows){const b=Math.floor(r.t/sec)*sec,l=o[o.length-1];
+  if(l&&l.t===b){l.h=Math.max(l.h,r.h);l.l=Math.min(l.l,r.l);l.c=r.c;l.v+=r.v}else o.push({...r,t:b})}return o}
+async function getCandles(tf){
+  try{const r=await fetch('/api/candles?tf='+tf);if(r.status!==404&&(r.headers.get('content-type')||'').includes('json'))return await r.json()}catch(e){}
+  const key=localStorage.tdkey;if(!key)throw new Error('Open ⚙ Settings and paste your Twelve Data API key');
+  const m=TDMAP[tf],size=Math.min(m[1]*150,5000);
+  const j=await(await fetch(`https://api.twelvedata.com/time_series?symbol=XAU/USD&interval=${m[0]}&outputsize=${size}&timezone=UTC&apikey=${key}`)).json();
+  if(j.status==='error')throw new Error(j.message);
+  let rows=j.values.reverse().map(v=>({t:Date.parse(v.datetime.replace(' ','T')+'Z')/1000,o:+v.open,h:+v.high,l:+v.low,c:+v.close,v:+(v.volume||0)}));
+  if(m[1]>1)rows=resample(rows,m[1]*60);
+  return{symbol:'XAU/USD',tf,volumeSource:rows.some(x=>x.v>0)?'provider':'estimated',candles:rows.slice(-150)};
+}
+function App(){
+  const[tf,setTf]=useState('5m'),[S,setS]=useState(()=>{try{return{...DEF,...JSON.parse(localStorage.xfp||'{}')}}catch(e){return DEF}}),
+  [raw,setRaw]=useState(null),[err,setErr]=useState(''),[view,setView]=useState({off:0,cw:96}),[open,setOpen]=useState(false),[rs,setRs]=useState(0);
+  const cv=useRef(),drag=useRef(null);
+  useEffect(()=>{localStorage.xfp=JSON.stringify(S)},[S]);
+  useEffect(()=>{let dead=false;const go=async()=>{try{const j=await getCandles(tf);
+    if(dead)return;j.error?setErr(j.error):(setErr(''),setRaw(j))}catch(e){setErr(String(e))}};
+    setRaw(null);go();const id=setInterval(go,S.poll*1000);return()=>{dead=true;clearInterval(id)}},[tf,S.poll]);
+  const data=useMemo(()=>raw?enrich(raw.candles,S):[],[raw,S.tick,S.ratio,S.stack]);
+  useEffect(()=>{const f=()=>cv.current&&draw(cv.current,data,S,view);f();const ro=new ResizeObserver(()=>setRs(r=>r+1));ro.observe(cv.current);return()=>ro.disconnect()},[data,S,view,rs]);
+  const last=data[data.length-1],prev=data[data.length-2],real=raw&&raw.volumeSource==='provider';
+  const set=(k,v)=>setS(s=>({...s,[k]:v})),num=(k,st)=>h('label',null,k,h('input',{type:'number',step:st,value:S[k],onChange:e=>set(k,+e.target.value||DEF[k])})),
+  chk=(k,l)=>h('label',null,l,h('input',{type:'checkbox',checked:S[k],onChange:e=>set(k,e.target.checked)}));
+  const zoom=f=>setView(v=>({...v,cw:clamp(v.cw*f,24,220)}));
+  return h('div',{className:'app'},
+    h('div',{className:'bar'},h('b',{style:{color:'#facc15',letterSpacing:'.5px'}},'MayuraOderflow'),h('b',null,'XAUUSD'),
+      last&&h('span',{className:'px'+(last.c<(prev?prev.c:last.c)?' dn':'')},last.c.toFixed(2)),
+      TFS.map(t=>h('button',{key:t,className:t===tf?'on':'',onClick:()=>{setTf(t);setView(v=>({...v,off:0}))}},t)),
+      h('button',{onClick:()=>zoom(1.25)},'+'),h('button',{onClick:()=>zoom(.8)},'−'),h('button',{onClick:()=>setView(v=>({...v,off:0}))},'Latest'),
+      h('button',{onClick:()=>setOpen(!open)},'⚙ Settings'),
+      raw&&h('span',{className:'badge'+(real?' real':'')},real?'Volume: provider-reported':'Volume: ESTIMATED from OHLC (no real bid/ask)')),
+    err&&h('div',{className:'err'},err),
+    h('div',{className:'wrap'},h('canvas',{ref:cv,
+      onWheel:e=>zoom(Math.exp(-e.deltaY*.001)),
+      onPointerDown:e=>{drag.current={x:e.clientX,off:view.off};e.target.setPointerCapture(e.pointerId)},
+      onPointerMove:e=>{if(drag.current)setView(v=>({...v,off:clamp(drag.current.off+(e.clientX-drag.current.x)/v.cw,0,Math.max(0,data.length-5))}))},
+      onPointerUp:()=>drag.current=null}),
+      h('div',{className:'legend'},'Purple = bid (sell) · Green = ask (buy) · Yellow = POC · Blue = VAH/VAL · ABS = absorption'),
+      open&&h('div',{className:'panel'},num('tick',.1),num('ratio',.5),num('stack',1),num('va',5),num('poll',5),
+        chk('imb','Imbalances'),chk('abs','Absorption'),chk('profile','Volume/Delta profile'),chk('deltaPanel','Delta panel'),chk('levelDelta','Delta per level'),
+        h('label',null,'API key',h('input',{type:'password',defaultValue:localStorage.tdkey||'',style:{width:110,background:'#000',color:'#fff',border:'1px solid #333'},onChange:e=>{localStorage.tdkey=e.target.value.trim()}})),h('button',{onClick:()=>location.reload()},'Save key & reload'),h('button',{onClick:()=>setS(DEF)},'Reset'))));
+}
+ReactDOM.createRoot(document.getElementById('root')).render(h(App));
+</script></body></html>
